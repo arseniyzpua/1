@@ -1,0 +1,231 @@
+using System;
+using System.Linq;
+using System.Windows;
+using System.Windows.Controls;
+using OxyPlot;
+using OxyPlot.Series;
+using OxyPlot.Axes;
+
+namespace InterpolationLab
+{
+    public enum EdgePolicy { Clamp, Mirror, Repeat }
+
+    public abstract class CInterpolation
+    {
+        protected double[] X, Y;
+        protected bool IsUniform;
+        protected double H;
+
+        public abstract void SetSamples(double[] x, double[] y);
+        public abstract double Evaluate(double x);
+
+        protected int FindSegment(double x)
+        {
+            if (x <= X[0]) return 0;
+            if (x >= X[X.Length - 2]) return X.Length - 2;
+
+            if (IsUniform)
+            {
+                int i = (int)((x - X[0]) / H);
+                return Math.Min(i, X.Length - 2);
+            }
+            else
+            {
+                int low = 0, high = X.Length - 2;
+                while (low <= high)
+                {
+                    int mid = (low + high) / 2;
+                    if (X[mid] <= x && x < X[mid + 1]) return mid;
+                    if (x < X[mid]) high = mid - 1;
+                    else low = mid + 1;
+                }
+                return X.Length - 2;
+            }
+        }
+
+        protected int EdgeIndex(int i, EdgePolicy policy)
+        {
+            int n = X.Length;
+            switch (policy)
+            {
+                case EdgePolicy.Clamp: return Math.Max(0, Math.Min(n - 1, i));
+                case EdgePolicy.Mirror: return i < 0 ? -i : (i >= n ? 2 * n - i - 2 : i);
+                case EdgePolicy.Repeat: return (i + n) % n;
+                default: return i;
+            }
+        }
+    }
+
+    public class LineInterpolation : CInterpolation
+    {
+        public override void SetSamples(double[] x, double[] y)
+        {
+            if (x.Length != y.Length || x.Length < 2) throw new ArgumentException("Невірна кількість точок");
+            X = x; Y = y;
+            H = X[1] - X[0];
+            IsUniform = X.Zip(X.Skip(1), (a, b) => Math.Abs(b - a - H) < 1e-12).All(b => b);
+        }
+
+        public override double Evaluate(double x)
+        {
+            int i = FindSegment(x);
+            double t = (x - X[i]) / (X[i + 1] - X[i]);
+            return Y[i] * (1 - t) + Y[i + 1] * t;
+        }
+    }
+
+    public class HermiteInterpolation : CInterpolation
+    {
+        private EdgePolicy Policy;
+        public HermiteInterpolation(EdgePolicy policy = EdgePolicy.Clamp) { Policy = policy; }
+
+        public override void SetSamples(double[] x, double[] y)
+        {
+            if (x.Length != y.Length || x.Length < 4) throw new ArgumentException("Потрібно щонайменше 4 точки");
+            X = x; Y = y;
+            H = X[1] - X[0];
+            IsUniform = X.Zip(X.Skip(1), (a, b) => Math.Abs(b - a - H) < 1e-12).All(b => b);
+        }
+
+        public override double Evaluate(double x)
+        {
+            int i = FindSegment(x);
+            int im1 = EdgeIndex(i - 1, Policy);
+            int ip2 = EdgeIndex(i + 2, Policy);
+            double t = (x - X[i]) / (X[i + 1] - X[i]);
+            double a0 = Y[i];
+            double a1 = 0.5 * (Y[i + 1] - Y[im1]);
+            double a2 = Y[im1] - 2.5 * Y[i] + 2 * Y[i + 1] - 0.5 * Y[ip2];
+            double a3 = -0.5 * Y[im1] + 1.5 * Y[i] - 1.5 * Y[i + 1] + 0.5 * Y[ip2];
+            return ((a3 * t + a2) * t + a1) * t + a0;
+        }
+    }
+
+    public static class Tabulator
+    {
+        public static void GenerateData(Func<double, double> f, int P1, int P2, double X0, double X1,
+                                        out double[] A1X, out double[] A1Y,
+                                        out double[] A2X, out double[] LinearY, out double[] HermiteY,
+                                        EdgePolicy policy = EdgePolicy.Clamp)
+        {
+            A1X = Enumerable.Range(0, P1).Select(j => X0 + j * (X1 - X0) / (P1 - 1)).ToArray();
+            A1Y = A1X.Select(f).ToArray();
+            A2X = Enumerable.Range(0, P2).Select(j => X0 + j * (X1 - X0) / (P2 - 1)).ToArray();
+
+            var linear = new LineInterpolation();
+            linear.SetSamples(A1X, A1Y);
+
+            var hermite = new HermiteInterpolation(policy);
+            hermite.SetSamples(A1X, A1Y);
+
+            LinearY = A2X.Select(x => linear.Evaluate(x)).ToArray();
+            HermiteY = A2X.Select(x => hermite.Evaluate(x)).ToArray();
+        }
+    }
+
+    public partial class MainWindow : Window
+    {
+        private LineSeries seriesA1, seriesLinear, seriesHermite;
+
+        public MainWindow()
+        {
+            InitializeComponent();
+            Loaded += MainWindow_Loaded;
+        }
+
+        private void MainWindow_Loaded(object sender, RoutedEventArgs e)
+        {
+            UpdatePlot();
+        }
+
+        private Func<double, double> GetCurrentFunction()
+        {
+            if (FuncCombo.SelectedItem is ComboBoxItem item)
+            {
+                if (item.Content.ToString() == "sin(x)") return x => Math.Sin(x);
+                else if (item.Content.ToString() == "|x-1|") return x => Math.Abs(x - 1);
+            }
+            return x => Math.Sin(x);
+        }
+
+        private EdgePolicy GetCurrentEdgePolicy()
+        {
+            if (FuncCombo.SelectedItem is ComboBoxItem item)
+            {
+                if (item.Content.ToString() == "sin(x)") return EdgePolicy.Repeat;
+            }
+            return EdgePolicy.Clamp;
+        }
+
+        private void UpdatePlot()
+        {
+            if (!IsLoaded) return;
+
+            int P1 = (int)SliderP1.Value;
+            int P2 = (int)SliderP2.Value;
+            TextP1.Text = P1.ToString();
+            TextP2.Text = P2.ToString();
+
+            var f = GetCurrentFunction();
+            var policy = GetCurrentEdgePolicy();
+
+            double X0, X1;
+            if (FuncCombo.SelectedItem is ComboBoxItem item && item.Content.ToString() == "|x-1|")
+            {
+                X0 = 0;
+                X1 = 2;
+            }
+            else
+            {
+                X0 = 0;
+                X1 = 2 * Math.PI;
+            }
+
+            Tabulator.GenerateData(f, P1, P2, X0, X1,
+                                   out double[] A1X, out double[] A1Y,
+                                   out double[] A2X, out double[] LinearY, out double[] HermiteY,
+                                   policy);
+
+            var model = new PlotModel { Title = "Інтерполяція табличних даних" };
+            model.Axes.Add(new LinearAxis { Position = AxisPosition.Bottom, Minimum = X0, Maximum = X1 });
+
+            double ymin = Math.Min(A1Y.Min(), Math.Min(LinearY.Min(), HermiteY.Min())) - 0.1;
+            double ymax = Math.Max(A1Y.Max(), Math.Max(LinearY.Max(), HermiteY.Max())) + 0.1;
+            model.Axes.Add(new LinearAxis { Position = AxisPosition.Left, Minimum = ymin, Maximum = ymax });
+
+            seriesA1 = new LineSeries { Title = "A1 (маркери)", MarkerType = MarkerType.Circle, MarkerSize = 4, LineStyle = LineStyle.None };
+            seriesLinear = new LineSeries { Title = "Лінійна", LineStyle = LineStyle.Solid };
+            seriesHermite = new LineSeries { Title = "Ермітова", LineStyle = LineStyle.Solid };
+
+            for (int i = 0; i < A1X.Length; i++) seriesA1.Points.Add(new DataPoint(A1X[i], A1Y[i]));
+            for (int i = 0; i < A2X.Length; i++)
+            {
+                seriesLinear.Points.Add(new DataPoint(A2X[i], LinearY[i]));
+                seriesHermite.Points.Add(new DataPoint(A2X[i], HermiteY[i]));
+            }
+
+            model.Series.Add(seriesA1);
+            model.Series.Add(seriesLinear);
+            model.Series.Add(seriesHermite);
+
+            PlotView.Model = model;
+
+            OnSeriesChecked(null, null);
+        }
+
+        private void OnSeriesChecked(object sender, RoutedEventArgs e)
+        {
+            if (seriesA1 == null || seriesLinear == null || seriesHermite == null || PlotView?.Model == null)
+                return;
+
+            seriesA1.IsVisible = CheckA1?.IsChecked == true;
+            seriesLinear.IsVisible = CheckLinear?.IsChecked == true;
+            seriesHermite.IsVisible = CheckHermite?.IsChecked == true;
+
+            PlotView.Model.InvalidatePlot(true);
+        }
+
+        private void Slider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e) => UpdatePlot();
+        private void FuncCombo_SelectionChanged(object sender, SelectionChangedEventArgs e) => UpdatePlot();
+    }
+}
